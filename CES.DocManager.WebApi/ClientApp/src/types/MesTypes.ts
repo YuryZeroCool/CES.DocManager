@@ -14,6 +14,7 @@ export interface INotesState {
   vat: string;
   createdActId: number;
   actsList: ActsList[];
+  vehicleReportList: VehicleReportRow[];
   selectedActId: number;
   deletedActId: number;
 }
@@ -104,8 +105,20 @@ export interface ActsList {
   contractId: number;
 }
 
+export interface VehicleReportRow {
+  carNumber: string;
+  waterCount: number;
+  cleaning100: number;
+  cleaning150: number;
+  cleaning200: number;
+  cleaning300: number;
+  installationHours: number;
+  mileageCount: number;
+}
+
 export interface ActsListRes {
   actsList: ActsList[];
+  vehicleReportList: VehicleReportRow[];
 }
 
 export interface ActsHistoryParams {

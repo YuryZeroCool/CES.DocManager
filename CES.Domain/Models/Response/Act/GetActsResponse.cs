@@ -5,6 +5,27 @@ namespace CES.Domain.Models.Response.Act
     public class GetActsResponse
     {
         public List<Act> ActsList { get; set; } = new();
+
+        public List<VehicleReportRow> VehicleReportList { get; set; } = new();
+    }
+
+    public class VehicleReportRow
+    {
+        public string CarNumber { get; set; } = string.Empty;
+
+        public decimal WaterCount { get; set; }
+
+        public decimal Cleaning100 { get; set; }
+
+        public decimal Cleaning150 { get; set; }
+
+        public decimal Cleaning200 { get; set; }
+
+        public decimal Cleaning300 { get; set; }
+
+        public decimal InstallationHours { get; set; }
+
+        public decimal MileageCount { get; set; }
     }
 
     public class Act
