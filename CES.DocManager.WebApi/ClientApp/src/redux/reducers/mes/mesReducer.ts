@@ -40,6 +40,7 @@ const initial: INotesState = {
   vat: '0',
   createdActId: 0,
   actsList: [],
+  vehicleReportList: [],
   selectedActId: 0,
   deletedActId: 0,
 };
@@ -215,12 +216,14 @@ const mesReducer = createSlice({
     });
     builder.addCase(getActsList.fulfilled, (state, action) => {
       state.actsList = action.payload.actsList;
+      state.vehicleReportList = action.payload.vehicleReportList ?? [];
       state.requestStatus = 'fulfilled';
     });
     builder.addCase(getActsList.rejected, (state, action) => {
       state.requestStatus = 'rejected';
       state.mesError = action.payload?.message || 'Произошла ошибка при загрузке актов';
       state.actsList = [];
+      state.vehicleReportList = [];
     });
 
     builder.addCase(deleteAct.pending, (state) => {

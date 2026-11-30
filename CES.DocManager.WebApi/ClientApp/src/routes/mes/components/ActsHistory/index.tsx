@@ -9,6 +9,7 @@ import { getActsList, getOrganizationType } from 'redux/actions/mes';
 import { IAuthResponseType } from 'redux/store/configureStore';
 import ActsListTable from './components/ActsListTable';
 import ActsListHeader from './components/ActsListHeader';
+import VehicleReportTable from './components/VehicleReportTable';
 
 interface ActsHistoryProps {
   editActModalOpen: () => void;
@@ -87,6 +88,8 @@ function ActsHistory(props: ActsHistoryProps) {
         updateActsHistoryParams={updateActsHistoryParams}
         handleGetActsListBtnClick={handleGetActsListBtnClick}
       />
+
+      <VehicleReportTable />
 
       <ActsListTable
         editActModalOpen={editActModalOpen}

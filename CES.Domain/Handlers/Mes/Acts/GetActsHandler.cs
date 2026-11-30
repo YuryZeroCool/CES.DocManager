@@ -1,6 +1,7 @@
 ﻿using AutoMapper;
 using CES.Domain.Models.Request.Mes.Acts;
 using CES.Domain.Models.Response.Act;
+using CES.Domain.Services;
 using CES.Infra;
 using CES.Infra.Models.Mes;
 using MediatR;
@@ -76,6 +77,18 @@ namespace CES.Domain.Handlers.Mes.Acts
                     throw new System.Exception("Нет актов");
                 }
 
+                var actIds = acts.Select(x => x.Id).ToList();
+                var notesByActId = await _ctx.NoteEntities!
+                    .Include(p => p.Street)
+                    .Include(p => p.HouseNumber)
+                    .Include(p => p.Entrance)
+                    .Where(x => x.ActId != null && actIds.Contains(x.ActId.Value))
+                    .ToListAsync(cancellationToken);
+
+                var notesLookup = notesByActId
+                    .GroupBy(x => x.ActId!.Value)
+                    .ToDictionary(x => x.Key, x => x.ToList());
+
                 var data = new GetActsResponse
                 {
                     ActsList = new List<Act>()
@@ -84,15 +97,15 @@ namespace CES.Domain.Handlers.Mes.Acts
                 foreach (var act in acts)
                 {
                     var actModel = _mapper.Map<Act>(act);
-                    actModel.Works = JsonSerializer.Deserialize<List<Work>>(act.WorkPerformAct!);
+                    actModel.Works = string.IsNullOrWhiteSpace(act.WorkPerformAct)
+                        ? new List<Work>()
+                        : JsonSerializer.Deserialize<List<Work>>(act.WorkPerformAct);
 
-                    var notes = await _ctx.NoteEntities!
-                        .Include(p => p.Street)
-                        .Include(p => p.HouseNumber)
-                        .Include(p => p.Entrance)
-                        .Where(x => x.ActId == act.Id).ToListAsync(cancellationToken);
+                    if (notesLookup.TryGetValue(act.Id, out var notes))
+                    {
+                        actModel.NotesWithoutAct = _mapper.Map<List<FullNoteData>>(notes);
+                    }
 
-                    if (notes is not null) actModel.NotesWithoutAct = _mapper.Map<List<FullNoteData>>(notes);
                     data.ActsList.Add(actModel);
                 }
 
@@ -101,7 +114,10 @@ namespace CES.Domain.Handlers.Mes.Acts
                     .ThenBy(p => p.Organization)
                     .ToList();
 
-                return await Task.FromResult(data);
+                data.VehicleReportList = VehicleReportAggregator.Build(
+                    data.ActsList.Select(act => (act.NumberPlateOfCar, act.Works)));
+
+                return data;
             }
             throw new NotImplementedException();
         }
