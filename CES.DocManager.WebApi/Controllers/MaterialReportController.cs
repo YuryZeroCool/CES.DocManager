@@ -101,9 +101,14 @@ namespace CES.DocManager.WebApi.Controllers
                 if (uploadedFile.Length == 0 || uploadedFile == null) throw new Exception("Упс! Что-то пошло не так");
                 await _mediator.Send(new AddMaterialReportRequest() { File = uploadedFile });
 
-                var path = _appEnvironment.WebRootPath + "/download/" + uploadedFile.FileName;
-                await using var fileStream = new FileStream(path, FileMode.Create);
-                await uploadedFile.CopyToAsync(fileStream);
+                if (!string.IsNullOrEmpty(_appEnvironment.WebRootPath))
+                {
+                    var directory = Path.Combine(_appEnvironment.WebRootPath, "download");
+                    Directory.CreateDirectory(directory);
+                    var path = Path.Combine(directory, Path.GetFileName(uploadedFile.FileName));
+                    await using var fileStream = new FileStream(path, FileMode.Create);
+                    await uploadedFile.CopyToAsync(fileStream);
+                }
 
                 HttpContext.Response.StatusCode = 200;
 
@@ -112,7 +117,7 @@ namespace CES.DocManager.WebApi.Controllers
             catch (Exception e)
             {
                 HttpContext.Response.StatusCode = ((int)HttpStatusCode.NotFound);
-                return new ErrorResponse(e.Message);
+                return new ErrorResponse(e.GetBaseException().Message);
             }
         }
 
