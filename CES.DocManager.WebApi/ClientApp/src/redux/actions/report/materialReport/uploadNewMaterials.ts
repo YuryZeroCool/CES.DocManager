@@ -1,6 +1,7 @@
 import { createAsyncThunk } from '@reduxjs/toolkit';
-import $api from '../../../../http/loginHttp';
-import { FetchTodosError } from '../../../../types/type';
+import $api from 'http/loginHttp';
+import { FetchTodosError } from 'types/type';
+import { parseApiErrorMessage } from 'utils/parseApiErrorMessage';
 
 const uploadNewMaterials = createAsyncThunk<string,
 FormData, { rejectValue: FetchTodosError }>(
@@ -18,8 +19,9 @@ FormData, { rejectValue: FetchTodosError }>(
       });
       return response.data;
     } catch (err) {
+      const message = await parseApiErrorMessage(err, 'Файл не загружен');
       return rejectWithValue({
-        message: 'Файл не загружен',
+        message,
       });
     }
   },

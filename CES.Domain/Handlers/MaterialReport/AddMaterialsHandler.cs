@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
@@ -10,7 +10,7 @@ using CES.Infra;
 using CES.Infra.Models.MaterialReport;
 using MediatR;
 using Microsoft.EntityFrameworkCore;
-using Spire.Xls;
+using NPOI.SS.UserModel;
 
 namespace CES.Domain.Handlers.MaterialReport
 {
@@ -23,7 +23,9 @@ namespace CES.Domain.Handlers.MaterialReport
     {
         // В Excel: N (индекс 13) — количество остатка на конец периода,
         // O (индекс 14) — сумма остатка на конец периода.
+        // Материал всегда в колонке B. Партия может быть в B или в C.
         private const int ProductNameColumn = 1;
+        private const int PartyColumn = 2;
         private const int PriceColumn = 5;
         private const int UnitColumn = 6;
         private const int EndingCountColumn = 13;
@@ -31,6 +33,8 @@ namespace CES.Domain.Handlers.MaterialReport
 
         private readonly DocMangerContext _ctx;
         private readonly ICurrentUserRole _currentUserRole;
+        private readonly Dictionary<string, UnitEntity> _unitsByName =
+            new(StringComparer.OrdinalIgnoreCase);
 
         public AddMaterialsHandler(
             DocMangerContext ctx,
@@ -48,21 +52,25 @@ namespace CES.Domain.Handlers.MaterialReport
                 throw new InvalidOperationException("Файл Excel не передан или пуст.");
 
             var ownerRole = _currentUserRole.GetRole();
+            _unitsByName.Clear();
 
             // Сначала полностью читаем и проверяем структуру Excel.
             // До начала транзакции база данных не изменяется.
-            var workbook = new Workbook();
-            using (var stream = request.File.OpenReadStream())
-            {
-                workbook.LoadFromStream(stream);
-            }
+            // NPOI читает весь файл: FreeSpire.XLS обрезает .xls после 200 строк.
+            using var uploadStream = request.File.OpenReadStream();
+            using var memoryStream = new MemoryStream();
+            await uploadStream.CopyToAsync(memoryStream, cancellationToken);
+            memoryStream.Position = 0;
 
-            var sheet = workbook.Worksheets[0];
+            using var workbook = WorkbookFactory.Create(memoryStream);
+            var sheet = workbook.GetSheetAt(0);
             var importedAccounts = ReadExcel(sheet);
             var expectedTotalSum = ReadGrandTotal(sheet);
 
             if (importedAccounts.Count == 0)
                 throw new InvalidOperationException("В Excel не найдены строки «По счету ...».");
+
+            _ctx.Database.SetCommandTimeout(180);
 
             await using var transaction = await _ctx.Database
                 .BeginTransactionAsync(cancellationToken);
@@ -91,12 +99,12 @@ namespace CES.Domain.Handlers.MaterialReport
                         await _ctx.ProductsGroupAccount.AddAsync(
                             dbAccount,
                             cancellationToken);
-
-                        await _ctx.SaveChangesAsync(cancellationToken);
                     }
 
                     accountsByName.Add(importedAccount.Name, dbAccount);
                 }
+
+                await _ctx.SaveChangesAsync(cancellationToken);
 
                 // Синхронизируем каждый счёт из отчёта. Для родительских счетов
                 // список материалов обычно пустой — это нормально: синхронизируются
@@ -109,6 +117,14 @@ namespace CES.Domain.Handlers.MaterialReport
                         ownerRole,
                         cancellationToken);
                 }
+
+                // Счета, которых нет в Excel, для текущей роли больше не действуют.
+                // Удаляем только свободные остатки этой роли: счета общие,
+                // материалы другой роли на тех же счетах сохраняются.
+                await RemoveRoleMaterialsMissingFromReportAsync(
+                    importedAccounts,
+                    ownerRole,
+                    cancellationToken);
 
                 // Проверяем каждый заголовок счёта. Для родительского счёта
                 // фактические данные включают все его дочерние счета, но каждая
@@ -174,23 +190,31 @@ namespace CES.Domain.Handlers.MaterialReport
             }
             catch (System.Exception ex)
             {
-                await transaction.RollbackAsync(CancellationToken.None);
+                try
+                {
+                    await transaction.RollbackAsync(CancellationToken.None);
+                }
+                catch (System.Exception)
+                {
+                    // Исходная ошибка импорта важнее ошибки отката.
+                }
+
                 throw new InvalidOperationException(
-                    $"Импорт отменён. Все изменения базы данных откачены. Причина: {ex.Message}",
+                    $"Импорт отменён. Все изменения базы данных откачены. Причина: {ex.GetBaseException().Message}",
                     ex);
             }
         }
 
-        private static List<ImportAccount> ReadExcel(Worksheet sheet)
+        private static List<ImportAccount> ReadExcel(ISheet sheet)
         {
             var result = new List<ImportAccount>();
             ImportAccount? currentAccount = null;
             ImportProduct? currentProduct = null;
 
-            for (var rowIndex = 0; rowIndex < sheet.Rows.Length; rowIndex++)
+            for (var rowIndex = 0; rowIndex <= sheet.LastRowNum; rowIndex++)
             {
-                var row = sheet.Rows[rowIndex];
-                var firstCell = GetCellText(row, 0);
+                var row = sheet.GetRow(rowIndex);
+                var firstCell = GetCellString(row, 0);
 
                 // Строка общего итога не является счётом.
                 if (firstCell.StartsWith("ИТОГО", StringComparison.OrdinalIgnoreCase))
@@ -217,8 +241,8 @@ namespace CES.Domain.Handlers.MaterialReport
                     {
                         Name = firstCell,
                         Code = accountCode,
-                        ExpectedCount = ParseDecimal(GetCellText(row, EndingCountColumn)),
-                        ExpectedSum = ParseDecimal(GetCellText(row, EndingSumColumn))
+                        ExpectedCount = GetCellDecimal(row, EndingCountColumn),
+                        ExpectedSum = RoundMoney(GetCellDecimal(row, EndingSumColumn))
                     };
 
                     result.Add(currentAccount);
@@ -229,38 +253,42 @@ namespace CES.Domain.Handlers.MaterialReport
                 if (currentAccount == null)
                     continue;
 
-                // ВАЖНО: и материал, и партия находятся в колонке B (индекс 1).
-                // Поэтому сначала распознаём партию, а уже потом материал.
-                var nameCell = GetCellText(row, ProductNameColumn);
-                if (string.IsNullOrWhiteSpace(nameCell))
-                    continue;
+                // Сначала распознаём партию: в разных выгрузках она бывает
+                // и в колонке B, и в колонке C.
+                var nameCell = GetCellString(row, ProductNameColumn);
+                var partyCell = GetCellString(row, PartyColumn);
+                var partyText = IsPartyText(nameCell)
+                    ? nameCell
+                    : IsPartyText(partyCell)
+                        ? partyCell
+                        : null;
 
-                if (nameCell.StartsWith("Партия", StringComparison.OrdinalIgnoreCase))
+                if (partyText != null)
                 {
                     if (currentProduct == null)
                     {
                         throw new InvalidOperationException(
-                            $"Партия «{nameCell}» не привязана к материалу " +
+                            $"Партия «{partyText}» не привязана к материалу " +
                             $"(счёт {currentAccount.Name}, строка Excel {rowIndex + 1}).");
                     }
 
-                    var separatorIndex = nameCell.IndexOf(
+                    var separatorIndex = partyText.IndexOf(
                         " от ", StringComparison.OrdinalIgnoreCase);
 
                     if (separatorIndex < 0)
                     {
                         throw new InvalidOperationException(
-                            $"Не удалось определить номер и дату партии: «{nameCell}» " +
+                            $"Не удалось определить номер и дату партии: «{partyText}» " +
                             $"(строка Excel {rowIndex + 1}).");
                     }
 
-                    var partyName = nameCell["Партия".Length..separatorIndex].Trim();
-                    var dateText = nameCell[(separatorIndex + 4)..].Trim();
+                    var partyName = partyText["Партия".Length..separatorIndex].Trim();
+                    var dateText = partyText[(separatorIndex + 4)..].Trim();
 
                     if (string.IsNullOrWhiteSpace(partyName))
                     {
                         throw new InvalidOperationException(
-                            $"Не указан номер партии: «{nameCell}» " +
+                            $"Не указан номер партии: «{partyText}» " +
                             $"(строка Excel {rowIndex + 1}).");
                     }
 
@@ -278,10 +306,10 @@ namespace CES.Domain.Handlers.MaterialReport
                     var importedParty = new ImportParty
                     {
                         Name = partyName,
-                        Date = partyDate,
-                        Price = ParseDecimal(GetCellText(row, PriceColumn)),
-                        Count = ParseDecimal(GetCellText(row, EndingCountColumn)),
-                        TotalSum = ParseDecimal(GetCellText(row, EndingSumColumn))
+                        Date = NormalizePartyDate(partyDate),
+                        Price = RoundMoney(GetCellDecimal(row, PriceColumn)),
+                        Count = GetCellDecimal(row, EndingCountColumn),
+                        TotalSum = RoundMoney(GetCellDecimal(row, EndingSumColumn))
                     };
 
                     if (currentProduct.Parties.Any(x =>
@@ -296,8 +324,11 @@ namespace CES.Domain.Handlers.MaterialReport
                     continue;
                 }
 
+                if (string.IsNullOrWhiteSpace(nameCell))
+                    continue;
+
                 // Если строка не начинается с «Партия», это строка материала.
-                var unit = GetCellText(row, UnitColumn);
+                var unit = GetCellString(row, UnitColumn);
                 if (string.IsNullOrWhiteSpace(unit))
                 {
                     throw new InvalidOperationException(
@@ -339,23 +370,22 @@ namespace CES.Domain.Handlers.MaterialReport
             return result;
         }
 
-        private static decimal ReadGrandTotal(Worksheet sheet)
+        private static decimal ReadGrandTotal(ISheet sheet)
         {
-            for (var rowIndex = 0; rowIndex < sheet.Rows.Length; rowIndex++)
+            for (var rowIndex = 0; rowIndex <= sheet.LastRowNum; rowIndex++)
             {
-                var row = sheet.Rows[rowIndex];
-                var firstCell = GetCellText(row, 0);
+                var row = sheet.GetRow(rowIndex);
+                var firstCell = GetCellString(row, 0);
 
                 if (firstCell.StartsWith("ИТОГО", StringComparison.OrdinalIgnoreCase))
                 {
-                    var value = GetCellText(row, EndingSumColumn);
-                    if (string.IsNullOrWhiteSpace(value))
+                    if (!HasCellValue(row, EndingSumColumn))
                     {
                         throw new InvalidOperationException(
                             "В строке ИТОГО не заполнена сумма в колонке «Остаток на конец периода».");
                     }
 
-                    return ParseDecimal(value);
+                    return RoundMoney(GetCellDecimal(row, EndingSumColumn));
                 }
             }
 
@@ -390,21 +420,23 @@ namespace CES.Domain.Handlers.MaterialReport
                     {
                         Name = importedProduct.Name,
                         Unit = unit,
-                        UnitId = unit.Id,
                         Account = dbAccount,
                         ProductGroupAccountId = dbAccount.Id,
                         OwnerRole = ownerRole,
                         Parties = new List<PartyEntity>()
                     };
 
+                    if (unit.Id != 0)
+                        product.UnitId = unit.Id;
+
                     await _ctx.Products.AddAsync(product, cancellationToken);
-                    await _ctx.SaveChangesAsync(cancellationToken);
                     dbProducts.Add(product);
                 }
                 else
                 {
                     product.Unit = unit;
-                    product.UnitId = unit.Id;
+                    if (unit.Id != 0)
+                        product.UnitId = unit.Id;
                 }
 
                 var dbParties = product.Parties?.ToList() ?? new List<PartyEntity>();
@@ -412,7 +444,8 @@ namespace CES.Domain.Handlers.MaterialReport
                 foreach (var importedParty in importedProduct.Parties)
                 {
                     var matchingParties = dbParties.Where(x =>
-                            x.Name == importedParty.Name && x.PartyDate == importedParty.Date)
+                            x.Name == importedParty.Name
+                            && NormalizePartyDate(x.PartyDate) == importedParty.Date)
                         .ToList();
 
                     if (matchingParties.Count > 1)
@@ -430,9 +463,11 @@ namespace CES.Domain.Handlers.MaterialReport
                             Name = importedParty.Name,
                             PartyDate = importedParty.Date,
                             DateCreated = DateTime.Now,
-                            Product = product,
-                            ProductId = product.Id
+                            Product = product
                         };
+
+                        if (product.Id != 0)
+                            party.ProductId = product.Id;
 
                         await _ctx.Parties.AddAsync(party, cancellationToken);
                         dbParties.Add(party);
@@ -476,6 +511,38 @@ namespace CES.Domain.Handlers.MaterialReport
             await _ctx.SaveChangesAsync(cancellationToken);
         }
 
+        private async Task RemoveRoleMaterialsMissingFromReportAsync(
+            IReadOnlyCollection<ImportAccount> importedAccounts,
+            string ownerRole,
+            CancellationToken cancellationToken)
+        {
+            var importedAccountNames = importedAccounts
+                .Select(x => x.Name)
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+            var roleProducts = await _ctx.Products
+                .Include(x => x.Parties)
+                .Include(x => x.Account)
+                .Where(x => x.OwnerRole == ownerRole)
+                .ToListAsync(cancellationToken);
+
+            var staleProducts = roleProducts
+                .Where(x => string.IsNullOrWhiteSpace(x.Account?.AccountName)
+                            || !importedAccountNames.Contains(x.Account.AccountName))
+                .ToList();
+
+            foreach (var staleProduct in staleProducts)
+            {
+                if (staleProduct.Parties != null && staleProduct.Parties.Count > 0)
+                    _ctx.Parties.RemoveRange(staleProduct.Parties);
+
+                _ctx.Products.Remove(staleProduct);
+            }
+
+            if (staleProducts.Count > 0)
+                await _ctx.SaveChangesAsync(cancellationToken);
+        }
+
         private async Task<UnitEntity> GetOrCreateUnitAsync(
             string unitName,
             CancellationToken cancellationToken)
@@ -483,16 +550,20 @@ namespace CES.Domain.Handlers.MaterialReport
             if (string.IsNullOrWhiteSpace(unitName))
                 throw new InvalidOperationException("У материала в Excel не указана единица измерения.");
 
+            if (_unitsByName.TryGetValue(unitName, out var cachedUnit))
+                return cachedUnit;
+
             var unit = await _ctx.Units.FirstOrDefaultAsync(
                 x => x.Name == unitName,
                 cancellationToken);
 
-            if (unit != null)
-                return unit;
+            if (unit == null)
+            {
+                unit = new UnitEntity { Name = unitName };
+                await _ctx.Units.AddAsync(unit, cancellationToken);
+            }
 
-            unit = new UnitEntity { Name = unitName };
-            await _ctx.Units.AddAsync(unit, cancellationToken);
-            await _ctx.SaveChangesAsync(cancellationToken);
+            _unitsByName[unitName] = unit;
             return unit;
         }
 
@@ -539,14 +610,14 @@ namespace CES.Domain.Handlers.MaterialReport
             decimal actual,
             decimal expected)
         {
-            const decimal tolerance = 0.00001m;
+            const decimal tolerance = 0.001m;
             var difference = actual - expected;
 
             if (Math.Abs(difference) > tolerance)
             {
                 throw new InvalidOperationException(
                     $"Счёт {accountName}: расхождение количества. " +
-                    $"Excel: {expected}; БД: {actual}; разница (БД − Excel): {difference}.");
+                    $"Excel: {expected:0.###}; БД: {actual:0.###}; разница (БД − Excel): {difference:0.###}.");
             }
         }
 
@@ -555,6 +626,8 @@ namespace CES.Domain.Handlers.MaterialReport
             decimal actual,
             decimal expected)
         {
+            actual = RoundMoney(actual);
+            expected = RoundMoney(expected);
             var difference = actual - expected;
 
             if (difference != 0m)
@@ -564,6 +637,9 @@ namespace CES.Domain.Handlers.MaterialReport
                     $"Excel: {expected}; БД: {actual}; разница (БД − Excel): {difference}.");
             }
         }
+
+        private static decimal RoundMoney(decimal value)
+            => Math.Round(value, 2, MidpointRounding.AwayFromZero);
 
         private static decimal ParseDecimal(string? value)
         {
@@ -603,27 +679,94 @@ namespace CES.Domain.Handlers.MaterialReport
             return result;
         }
 
-        private static string GetCellText(Spire.Xls.CellRange row, int columnIndex)
+        private static bool IsPartyText(string value)
+            => value.StartsWith("Партия", StringComparison.OrdinalIgnoreCase);
+
+        private static bool HasCellValue(IRow? row, int columnIndex)
         {
-            try
-            {
-                return row.CellList[columnIndex].Text?.Trim() ?? string.Empty;
-            }
-            catch (IndexOutOfRangeException)
-            {
+            var cell = row?.GetCell(columnIndex);
+            if (cell == null || cell.CellType == CellType.Blank)
+                return false;
+
+            if (cell.CellType == CellType.String)
+                return !string.IsNullOrWhiteSpace(cell.StringCellValue);
+
+            return true;
+        }
+
+        private static string GetCellString(IRow? row, int columnIndex)
+        {
+            var cell = row?.GetCell(columnIndex);
+            if (cell == null)
                 return string.Empty;
-            }
-            catch (ArgumentOutOfRangeException)
+
+            return cell.CellType switch
             {
-                return string.Empty;
+                CellType.String => cell.StringCellValue?.Trim() ?? string.Empty,
+                CellType.Numeric => DateUtil.IsCellDateFormatted(cell)
+                    ? Convert.ToDateTime(cell.DateCellValue)
+                        .ToString("dd.MM.yyyy HH:mm:ss", CultureInfo.GetCultureInfo("ru-RU"))
+                    : cell.NumericCellValue.ToString(CultureInfo.InvariantCulture),
+                CellType.Boolean => cell.BooleanCellValue.ToString(),
+                CellType.Formula => GetFormulaString(cell),
+                _ => cell.ToString()?.Trim() ?? string.Empty
+            };
+        }
+
+        private static string GetFormulaString(ICell cell)
+        {
+            return cell.CachedFormulaResultType switch
+            {
+                CellType.String => cell.StringCellValue?.Trim() ?? string.Empty,
+                CellType.Numeric => cell.NumericCellValue.ToString(CultureInfo.InvariantCulture),
+                CellType.Boolean => cell.BooleanCellValue.ToString(),
+                _ => string.Empty
+            };
+        }
+
+        private static decimal GetCellDecimal(IRow? row, int columnIndex)
+        {
+            var cell = row?.GetCell(columnIndex);
+            if (cell == null || cell.CellType == CellType.Blank)
+                return 0m;
+
+            if (cell.CellType == CellType.Numeric)
+                return ParseNumericCell(cell.NumericCellValue);
+
+            if (cell.CellType == CellType.Formula
+                && cell.CachedFormulaResultType == CellType.Numeric)
+            {
+                return ParseNumericCell(cell.NumericCellValue);
             }
+
+            return ParseDecimal(GetCellString(row, columnIndex));
+        }
+
+        private static decimal ParseNumericCell(double value)
+        {
+            return decimal.Parse(
+                value.ToString("G17", CultureInfo.InvariantCulture),
+                CultureInfo.InvariantCulture);
+        }
+
+        private static DateTime NormalizePartyDate(DateTime value)
+        {
+            // smalldatetime в SQL Server округляет время до минуты.
+            var rounded = value.AddSeconds(30);
+            return new DateTime(
+                rounded.Year,
+                rounded.Month,
+                rounded.Day,
+                rounded.Hour,
+                rounded.Minute,
+                0);
         }
 
         private static string GetPartyKey(ImportParty party)
             => $"{party.Name}\u001F{party.Date.Ticks}";
 
         private static string GetPartyKey(PartyEntity party)
-            => $"{party.Name ?? string.Empty}\u001F{party.PartyDate.Ticks}";
+            => $"{party.Name ?? string.Empty}\u001F{NormalizePartyDate(party.PartyDate).Ticks}";
 
         private sealed class ImportAccount
         {
